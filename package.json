@@ -1,0 +1,48 @@
+{
+  "name": "codegraph-omp",
+  "version": "0.1.0",
+  "description": "Deterministic CodeGraph structural intelligence extension for OhMyPi (OMP)",
+  "type": "module",
+  "main": "./dist/index.js",
+  "exports": {
+    ".": {
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "CONTEXT.md"
+  ],
+  "omp": {
+    "extensions": [
+      "./dist/index.js"
+    ]
+  },
+  "scripts": {
+    "build": "bun build ./src/index.ts --outdir dist --target bun",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "prepare": "bun run build"
+  },
+  "peerDependencies": {
+    "@oh-my-pi/pi-coding-agent": "18.20.2"
+  },
+  "peerDependenciesMeta": {
+    "@oh-my-pi/pi-coding-agent": {
+      "optional": true
+    }
+  },
+  "keywords": [
+    "omp",
+    "oh-my-pi",
+    "codegraph",
+    "ast",
+    "extension"
+  ],
+  "license": "MIT",
+  "devDependencies": {
+    "@types/bun": "^1.4.4",
+    "typescript": "^7.0.2"
+  }
+}
