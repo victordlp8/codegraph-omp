@@ -4,9 +4,14 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { DEFAULT_CONFIG } from "../src/config";
-import { callCodeGraphToolWithFallback, callDaemonTool, getDaemonSocketCandidates } from "../src/daemon-client";
+import {
+  callCodeGraphToolWithFallback,
+  callDaemonTool,
+  closeDaemonConnections,
+  getDaemonSocketCandidates,
+} from "../src/daemon-client";
 import { openGraphDb } from "../src/db";
-import { hasWorkspaceChangesSinceSync, runPreRequestSync } from "../src/sync";
+import { createSyncCoordinator, hasWorkspaceChangesSinceSync, runPreRequestSync } from "../src/sync";
 
 const tempDirs: string[] = [];
 
@@ -122,6 +127,42 @@ describe("runPreRequestSync & fast dirty check", () => {
 
     expect(outcome.kind).toBe("failed");
   });
+
+  test("SyncCoordinator coalesces post-edit sync with before_agent_start wait", async () => {
+    const dir = makeTempDir("cg-sync-coord-");
+    mkdirSync(path.join(dir, "src"), { recursive: true });
+    for (let i = 0; i < 6; i++) {
+      writeFileSync(path.join(dir, "src", `f${i}.ts`), `export const x${i} = ${i};\n`);
+    }
+    const cg = Bun.which("codegraph")!;
+    expect(Bun.spawnSync([cg, "init", "-y"], { cwd: dir }).exitCode).toBe(0);
+
+    const coord = createSyncCoordinator();
+    const gate = Promise.withResolvers<void>();
+    let syncCalls = 0;
+    const opts = {
+      cwd: dir,
+      config: DEFAULT_CONFIG,
+      cliCommand: cg,
+      dirtySinceLastSync: true,
+      runCli: async () => {
+        syncCalls++;
+        await gate.promise;
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    };
+
+    coord.schedulePostEditSync(opts, undefined, 0);
+    coord.schedulePostEditSync(opts, undefined, 0);
+    const p1 = coord.awaitPreRequestSync(opts);
+    const p2 = coord.awaitPreRequestSync(opts);
+    gate.resolve();
+    const [a, b] = await Promise.all([p1, p2]);
+    expect(a.kind).toBe("synced");
+    expect(b.kind).toBe("synced");
+    expect(syncCalls).toBe(1);
+    coord.dispose();
+  });
 });
 
 describe("daemon-client & CLI fallback", () => {
@@ -130,6 +171,7 @@ describe("daemon-client & CLI fallback", () => {
     mkdirSync(path.join(dir, ".codegraph"), { recursive: true });
     const pipePath = getDaemonSocketCandidates(dir)[0]!;
 
+    let initCount = 0;
     const { promise: ready, resolve: markReady } = Promise.withResolvers<void>();
     const server = net.createServer((socket) => {
       socket.write(JSON.stringify({ protocol: 1, pid: process.pid, codegraph: "1.6.2", socketPath: pipePath }) + "\n");
@@ -143,6 +185,7 @@ describe("daemon-client & CLI fallback", () => {
           if (!line) continue;
           const req = JSON.parse(line) as { id?: number; method?: string; params?: { name?: string } };
           if (req.method === "initialize") {
+            initCount++;
             socket.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: "2024-11-05" } }) + "\n");
           } else if (req.method === "tools/call") {
             socket.write(
@@ -166,18 +209,32 @@ describe("daemon-client & CLI fallback", () => {
     );
 
     try {
-      const daemonRes = await callDaemonTool({
+      const firstRes = await callDaemonTool({
         projectRoot: dir,
         toolName: "codegraph_explore",
         args: { query: "auth" },
         timeoutMs: 2000,
       });
-      expect(daemonRes).toEqual({
+      expect(firstRes).toEqual({
         ok: true,
         text: "daemon:codegraph_explore",
         isError: false,
       });
+
+      const secondRes = await callDaemonTool({
+        projectRoot: dir,
+        toolName: "codegraph_impact",
+        args: { symbol: "auth" },
+        timeoutMs: 2000,
+      });
+      expect(secondRes).toEqual({
+        ok: true,
+        text: "daemon:codegraph_impact",
+        isError: false,
+      });
+      expect(initCount).toBe(1);
     } finally {
+      closeDaemonConnections();
       server.close();
     }
 

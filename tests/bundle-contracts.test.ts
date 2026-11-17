@@ -2,7 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, mkdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { OmpExtensionAPI, OmpRegisteredTool, OmpToolCallEvent, OmpToolContext, OmpToolResultEvent } from "../src/omp-types";
+import type { OmpExtensionAPI, OmpToolCallEvent, OmpToolContext, OmpToolResultEvent } from "../src/omp-types";
+import { createOmpHarness } from "./harness";
 
 const tempDirs: string[] = [];
 
@@ -12,40 +13,6 @@ function makeTempDir(prefix: string): string {
   return dir;
 }
 
-function createHarness() {
-  const handlers = new Map<string, Array<(ev: unknown, ctx: OmpToolContext) => Promise<unknown>>>();
-  const tools = new Map<string, OmpRegisteredTool>();
-  const notices: string[] = [];
-
-  const api: OmpExtensionAPI = {
-    zod: {
-      object: (s: Record<string, unknown>) => s,
-      string: () => ({ describe: () => ({ optional: () => ({}) }), optional: () => ({ describe: () => ({}) }) }),
-      number: () => ({ describe: () => ({ optional: () => ({}) }), optional: () => ({ describe: () => ({}) }) }),
-    } as unknown as OmpExtensionAPI["zod"],
-    logger: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} },
-    setLabel: () => {},
-    on: ((event: string, handler: (ev: unknown, ctx: OmpToolContext) => unknown) => {
-      const list = handlers.get(event) ?? [];
-      list.push(async (ev, ctx) => handler(ev, ctx));
-      handlers.set(event, list);
-    }) as OmpExtensionAPI["on"],
-    registerTool: (tool) => {
-      tools.set(tool.name, tool);
-    },
-  };
-
-  async function emit(event: string, payload: unknown, ctx: OmpToolContext): Promise<unknown> {
-    let last: unknown;
-    for (const h of handlers.get(event) ?? []) {
-      const res = await h(payload, ctx);
-      if (res !== undefined) last = res;
-    }
-    return last;
-  }
-
-  return { api, handlers, tools, notices, emit };
-}
 
 afterEach(() => {
   delete process.env.CODEGRAPH_OMP_BIN;
@@ -81,7 +48,7 @@ describe("dist/index.js compiled bundle contracts", () => {
     }
 
     process.env.CODEGRAPH_OMP_GUARDRAIL = "strict";
-    const { api, tools, notices, emit } = createHarness();
+    const { api, tools, notices, emit } = createOmpHarness();
     mod.default(api);
 
     expect(Array.from(tools.keys())).toEqual([
@@ -157,6 +124,7 @@ describe("dist/index.js compiled bundle contracts", () => {
       ctx,
     )) as { block?: boolean } | undefined;
     expect(unblocked?.block).not.toBe(true);
+    await emit("session_shutdown", {}, ctx);
   });
 
   test("Graceful Degradation on Markdown-only repo and one-time notice fail-open when CLI missing", async () => {
@@ -168,7 +136,7 @@ describe("dist/index.js compiled bundle contracts", () => {
     writeFileSync(path.join(docsDir, "README.md"), "# Notes\n");
     writeFileSync(path.join(docsDir, "GUIDE.md"), "# Guide\n");
 
-    const h1 = createHarness();
+    const h1 = createOmpHarness();
     mod.default(h1.api);
     const ctx1: OmpToolContext = { cwd: docsDir, ui: { notify: (m) => h1.notices.push(m) } };
     await h1.emit("session_start", {}, ctx1);
@@ -192,7 +160,7 @@ describe("dist/index.js compiled bundle contracts", () => {
 
     // 2. Missing CLI -> single notice per session, fail-open on all turns & tools
     process.env.CODEGRAPH_OMP_BIN = path.join(docsDir, "missing-codegraph-bin");
-    const h2 = createHarness();
+    const h2 = createOmpHarness();
     mod.default(h2.api);
     const ctx2: OmpToolContext = { cwd: docsDir, ui: { notify: (m) => h2.notices.push(m) } };
     await h2.emit("session_start", {}, ctx2);

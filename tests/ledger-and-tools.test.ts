@@ -4,8 +4,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { DEFAULT_CONFIG } from "../src/config";
 import { SessionLedger } from "../src/ledger";
-import type { OmpExtensionAPI, OmpRegisteredTool } from "../src/omp-types";
 import { registerCodeGraphTools } from "../src/tools";
+import { createOmpHarness } from "./harness";
 
 const tempDirs: string[] = [];
 
@@ -42,43 +42,10 @@ describe("SessionLedger", () => {
   });
 });
 
-function createFakeExtensionApi() {
-  const tools: OmpRegisteredTool[] = [];
-  const fakeZod = {
-    object: (shape: Record<string, unknown>) => ({ kind: "object", shape }),
-    string: () => ({
-      kind: "string",
-      describe: () => ({ kind: "string", optional: () => ({ kind: "string", isOptional: true }) }),
-      optional: () => ({ kind: "string", isOptional: true, describe: () => ({ kind: "string", isOptional: true }) }),
-    }),
-    number: () => ({
-      kind: "number",
-      describe: () => ({ kind: "number", optional: () => ({ kind: "number", isOptional: true }) }),
-      optional: () => ({ kind: "number", isOptional: true, describe: () => ({ kind: "number", isOptional: true }) }),
-    }),
-  };
-
-  const api: OmpExtensionAPI = {
-    zod: fakeZod as unknown as OmpExtensionAPI["zod"],
-    logger: {
-      info: () => {},
-      warn: () => {},
-      error: () => {},
-      debug: () => {},
-    },
-    setLabel: () => {},
-    on: () => {},
-    registerTool: (tool) => {
-      tools.push(tool);
-    },
-  };
-
-  return { api, tools };
-}
 
 describe("registerCodeGraphTools (essential)", () => {
   test("registers codegraph_explore, codegraph_impact, and codegraph_callers as loadMode: essential with approval: read", () => {
-    const { api, tools } = createFakeExtensionApi();
+    const { api, tools } = createOmpHarness();
     const ledger = new SessionLedger();
     registerCodeGraphTools(api, {
       getConfig: () => DEFAULT_CONFIG,
@@ -86,19 +53,19 @@ describe("registerCodeGraphTools (essential)", () => {
       ledger,
     });
 
-    expect(tools.map((t) => t.name)).toEqual([
+    expect(Array.from(tools.keys())).toEqual([
       "codegraph_explore",
       "codegraph_impact",
       "codegraph_callers",
     ]);
-    for (const tool of tools) {
+    for (const tool of tools.values()) {
       expect(tool.loadMode).toBe("essential");
       expect(tool.approval).toBe("read");
     }
   });
 
   test("codegraph_callers queries bun:sqlite RO, unlocks symbol in SessionLedger, and degrades gracefully on unindexed repo", async () => {
-    const { api, tools } = createFakeExtensionApi();
+    const { api, tools } = createOmpHarness();
     const ledger = new SessionLedger();
     registerCodeGraphTools(api, {
       getConfig: () => DEFAULT_CONFIG,
@@ -106,7 +73,7 @@ describe("registerCodeGraphTools (essential)", () => {
       ledger,
     });
 
-    const callersTool = tools.find((t) => t.name === "codegraph_callers")!;
+    const callersTool = tools.get("codegraph_callers")!;
     const emptyDir = makeTempDir("cg-tools-empty-");
     const emptyRes = await callersTool.execute("tc1", { symbol: "anything" }, undefined, undefined, {
       cwd: emptyDir,
@@ -138,14 +105,22 @@ describe("registerCodeGraphTools (essential)", () => {
     expect(ledger.isSymbolUnlocked("unknown", "addScores")).toBe(true);
   });
 
-  test("codegraph_explore and codegraph_impact delegate through fallback runner and mark impact symbol in SessionLedger", async () => {
-    const { api, tools } = createFakeExtensionApi();
+  test("codegraph_explore delegates through fallback runner while codegraph_impact runs in-process over SQLite", async () => {
+    const { api, tools } = createOmpHarness();
     const ledger = new SessionLedger();
     const calls: string[][] = [];
 
     const dir = makeTempDir("cg-tools-cli-");
     mkdirSync(path.join(dir, "src"), { recursive: true });
     writeFileSync(path.join(dir, "src", "a.ts"), "export function ping(): string { return 'pong'; }\n");
+    writeFileSync(
+      path.join(dir, "src", "b.ts"),
+      "import { ping } from './a';\nexport function mid(): string { return ping(); }\n",
+    );
+    writeFileSync(
+      path.join(dir, "src", "c.ts"),
+      "import { mid } from './b';\nexport function top(): string { return mid(); }\n",
+    );
     const cg = Bun.which("codegraph")!;
     expect(Bun.spawnSync([cg, "init", "-y"], { cwd: dir }).exitCode).toBe(0);
 
@@ -159,11 +134,12 @@ describe("registerCodeGraphTools (essential)", () => {
       },
     });
 
-    const exploreTool = tools.find((t) => t.name === "codegraph_explore")!;
+    const exploreTool = tools.get("codegraph_explore")!;
     const exploreRes = await exploreTool.execute("tc3", { query: "ping flow" }, undefined, undefined, { cwd: dir });
     expect(exploreRes.content[0]?.text).toContain("cli-ok:explore");
+    expect(calls.length).toBe(1);
 
-    const impactTool = tools.find((t) => t.name === "codegraph_impact")!;
+    const impactTool = tools.get("codegraph_impact")!;
     const impactRes = await impactTool.execute(
       "tc4",
       { symbol: "ping", file: "src/a.ts" },
@@ -171,7 +147,13 @@ describe("registerCodeGraphTools (essential)", () => {
       undefined,
       { cwd: dir },
     );
-    expect(impactRes.content[0]?.text).toContain("cli-ok:impact");
+    const impactText = impactRes.content[0]?.text ?? "";
+    expect(impactText).toContain("depth 1:");
+    expect(impactText).toContain("mid@src/b.ts");
+    expect(impactText).toContain("depth 2:");
+    expect(impactText).toContain("top@src/c.ts");
+    expect((impactRes.details as { source?: string } | undefined)?.source).toBe("sqlite");
+    expect(calls.length).toBe(1);
     expect(ledger.isSymbolUnlocked("unknown", "ping")).toBe(true);
   });
 });

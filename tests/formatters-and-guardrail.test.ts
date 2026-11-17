@@ -5,16 +5,18 @@ import * as path from "node:path";
 import { DEFAULT_CONFIG } from "../src/config";
 import { openGraphDb } from "../src/db";
 import {
+  countLinesFast,
+  formatEdgeList,
   formatFindAugmentation,
   formatGrepAugmentation,
   formatReadAugmentation,
   normalizeRepoRelativePath,
 } from "../src/formatters";
-import { evaluateEditGuardrail, parseHashlineTargets } from "../src/guardrail";
+import { evaluateEditGuardrail, parseHashlineTargets, parseReplaceTargets } from "../src/guardrail";
 import codegraphOmpExtension from "../src/index";
 import { SessionLedger } from "../src/ledger";
-import type { OmpExtensionAPI, OmpToolCallEvent, OmpToolContext, OmpToolResultEvent } from "../src/omp-types";
-
+import type { OmpToolCallEvent, OmpToolContext, OmpToolResultEvent } from "../src/omp-types";
+import { createOmpHarness } from "./harness";
 const tempDirs: string[] = [];
 
 function makeTempDir(prefix: string): string {
@@ -73,6 +75,28 @@ afterEach(() => {
 });
 
 describe("formatters (read, grep, find)", () => {
+  test("countLinesFast matches newline counts and formatEdgeList formats [dyn] and overflow cleanly", () => {
+    expect(countLinesFast("")).toBe(0);
+    expect(countLinesFast("single")).toBe(1);
+    expect(countLinesFast("a\nb\r\nc")).toBe(3);
+    expect(
+      formatEdgeList(
+        [
+          { nodeId: "1", name: "a", kind: "function", edgeKind: "calls", filePath: "src/a.ts", line: 10, provenance: "ast" },
+          { nodeId: "2", name: "b", kind: "function", edgeKind: "calls", filePath: "src/b.ts", line: 20, provenance: "heuristic" },
+        ],
+        1,
+        true,
+      ),
+    ).toBe("a@src/a.ts:10 (+1 more)");
+    expect(
+      formatEdgeList(
+        [{ nodeId: "2", name: "b", kind: "function", edgeKind: "calls", filePath: "src/b.ts", line: 20, provenance: "heuristic" }],
+        2,
+      ),
+    ).toBe("b@src/b.ts:20[dyn]");
+  });
+
   test("normalizeRepoRelativePath strips selectors and skips URLs/outside paths", () => {
     const cwd = path.resolve("repo-root");
     expect(normalizeRepoRelativePath(cwd, "src/a.ts:10-40")).toBe("src/a.ts");
@@ -247,6 +271,113 @@ describe("guardrail (Advisory & Signature-Aware Strict)", () => {
       });
       expect(astRes.block).toBe(true);
       expect(astRes.reason).toContain("buildProfile");
+
+      // ast_edit with directory and glob patterns (plus negation)
+      const astDir = evaluateEditGuardrail({
+        db,
+        cwd: dir,
+        toolName: "ast_edit",
+        input: { paths: ["src"] },
+        mode: "strict",
+        ledger: new SessionLedger(),
+        maxCallers: DEFAULT_CONFIG.maxCallers,
+      });
+      expect(astDir.block).toBe(true);
+      expect(astDir.reason).toContain("src/");
+
+      const astGlobExcluded = evaluateEditGuardrail({
+        db,
+        cwd: dir,
+        toolName: "ast_edit",
+        input: { paths: ["src/*.ts", "!src/service.ts", "!src/repo.ts"] },
+        mode: "strict",
+        ledger: new SessionLedger(),
+        maxCallers: DEFAULT_CONFIG.maxCallers,
+      });
+      // Only caller-*.ts files remain, and they have 0 external callers
+      expect(astGlobExcluded.block).toBe(false);
+
+      const astBareGlob = evaluateEditGuardrail({
+        db,
+        cwd: dir,
+        toolName: "ast_edit",
+        input: { paths: ["*service.ts"] },
+        mode: "strict",
+        ledger: new SessionLedger(),
+        maxCallers: DEFAULT_CONFIG.maxCallers,
+      });
+      expect(astBareGlob.block).toBe(true);
+      expect(astBareGlob.reason).toContain("buildProfile");
+
+      // edit with _input (pre-normalized hashline)
+      const underInputSig = evaluateEditGuardrail({
+        db,
+        cwd: dir,
+        toolName: "edit",
+        input: { _input: "[src/service.ts#A1B2]\nPUT 2.=2:\n+export function buildProfile(id: number): string {" },
+        mode: "strict",
+        ledger: new SessionLedger(),
+        maxCallers: DEFAULT_CONFIG.maxCallers,
+      });
+      expect(underInputSig.block).toBe(true);
+      expect(underInputSig.reason).toContain("buildProfile");
+
+      // edit in replace mode: body-only stays allowed (advisory), signature change blocks under strict
+      const replaceBody = evaluateEditGuardrail({
+        db,
+        cwd: dir,
+        toolName: "edit",
+        input: {
+          path: "src/service.ts",
+          old_string: "  const pad10 = row.id.length + 10;",
+          new_string: "  const pad10 = row.id.length + 11;",
+        },
+        mode: "strict",
+        ledger: new SessionLedger(),
+        maxCallers: DEFAULT_CONFIG.maxCallers,
+      });
+      expect(replaceBody.block).toBe(false);
+      expect(replaceBody.additionalContext).toContain("buildProfile");
+
+      const replaceSig = evaluateEditGuardrail({
+        db,
+        cwd: dir,
+        toolName: "edit",
+        input: {
+          _path: "src/service.ts",
+          old_string: "export function buildProfile(id: string): string {",
+          new_string: "export function buildProfile(id: number): string {",
+        },
+        mode: "strict",
+        ledger: new SessionLedger(),
+        maxCallers: DEFAULT_CONFIG.maxCallers,
+      });
+      expect(replaceSig.block).toBe(true);
+      expect(replaceSig.reason).toContain("buildProfile");
+
+      // edit in patch mode: @@ diff hunk line numbers resolve exact range
+      const parsedPatch = parseReplaceTargets(dir, {
+        path: "src/service.ts",
+        edits: [{ op: "update", diff: "@@ -2,1 +2,1 @@\n-export function buildProfile(id: string): string {\n+export function buildProfile(id: number): string {" }],
+      });
+      expect(parsedPatch.targets).toEqual([
+        { relPath: "src/service.ts", startLine: 2, endLine: 2, isBlockReplace: false },
+      ]);
+
+      const patchSig = evaluateEditGuardrail({
+        db,
+        cwd: dir,
+        toolName: "edit",
+        input: {
+          path: "src/service.ts",
+          edits: [{ op: "update", diff: "@@ -2,1 +2,1 @@\n-old\n+new" }],
+        },
+        mode: "strict",
+        ledger: new SessionLedger(),
+        maxCallers: DEFAULT_CONFIG.maxCallers,
+      });
+      expect(patchSig.block).toBe(true);
+      expect(patchSig.reason).toContain("buildProfile");
     } finally {
       db.close();
     }
@@ -254,33 +385,15 @@ describe("guardrail (Advisory & Signature-Aware Strict)", () => {
 });
 
 describe("codegraphOmpExtension entrypoint wiring", () => {
-  test("wires lifecycle, tools, fail-open hooks, and one-time missing CLI notice", async () => {
-    const handlers = new Map<string, Array<(ev: unknown, ctx: OmpToolContext) => Promise<unknown>>>();
-    const notices: string[] = [];
-    const tools: string[] = [];
-
-    const api: OmpExtensionAPI = {
-      zod: {
-        object: (s: Record<string, unknown>) => s,
-        string: () => ({ describe: () => ({ optional: () => ({}) }), optional: () => ({ describe: () => ({}) }) }),
-        number: () => ({ describe: () => ({ optional: () => ({}) }), optional: () => ({ describe: () => ({}) }) }),
-      } as unknown as OmpExtensionAPI["zod"],
-      logger: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} },
-      setLabel: () => {},
-      on: ((event: string, handler: (ev: unknown, ctx: OmpToolContext) => unknown) => {
-        const list = handlers.get(event) ?? [];
-        list.push(async (ev, ctx) => handler(ev, ctx));
-        handlers.set(event, list);
-      }) as OmpExtensionAPI["on"],
-      registerTool: (tool) => {
-        tools.push(tool.name);
-      },
-    };
+  test("wires lifecycle, tools, Interceptor gating, session_switch reset, and shutdown cleanup", async () => {
+    const { api, handlers, tools, emit, notices } = createOmpHarness();
 
     codegraphOmpExtension(api);
-    expect(tools).toEqual(["codegraph_explore", "codegraph_impact", "codegraph_callers"]);
+    expect(Array.from(tools.keys())).toEqual(["codegraph_explore", "codegraph_impact", "codegraph_callers"]);
     expect(handlers.has("before_agent_start")).toBe(true);
     expect(handlers.has("session_clear")).toBe(true);
+    expect(handlers.has("session_switch")).toBe(true);
+    expect(handlers.has("session_shutdown")).toBe(true);
     expect(handlers.has("tool_call")).toBe(true);
     expect(handlers.has("tool_result")).toBe(true);
 
@@ -290,10 +403,27 @@ describe("codegraphOmpExtension entrypoint wiring", () => {
       ui: { notify: (msg) => notices.push(msg) },
     };
 
-    await handlers.get("session_start")?.[0]?.({}, ctx);
-    await handlers.get("before_agent_start")?.[0]?.({}, ctx);
+    await emit("session_start", {}, ctx);
+    await emit("before_agent_start", {}, ctx);
 
-    const readRes = (await handlers.get("tool_result")?.[0]?.(
+    // Short read (< minReadLines) emits nothing even when active
+    const shortRead = await emit(
+      "tool_result",
+      {
+        type: "tool_result",
+        toolName: "read",
+        toolCallId: "r0",
+        input: { path: "src/service.ts:1-5" },
+        content: [{ type: "text", text: "1: a\n2: b\n3: c" }],
+        details: undefined,
+        isError: false,
+      } satisfies OmpToolResultEvent,
+      ctx,
+    );
+    expect(shortRead).toBeUndefined();
+
+    const readRes = (await emit(
+      "tool_result",
       {
         type: "tool_result",
         toolName: "read",
@@ -307,7 +437,8 @@ describe("codegraphOmpExtension entrypoint wiring", () => {
     )) as { additionalContext?: string } | undefined;
     expect(readRes?.additionalContext).toContain("buildProfile");
 
-    const editCall = (await handlers.get("tool_call")?.[0]?.(
+    const editCall = (await emit(
+      "tool_call",
       {
         type: "tool_call",
         toolName: "edit",
@@ -318,5 +449,26 @@ describe("codegraphOmpExtension entrypoint wiring", () => {
     )) as { additionalContext?: string; block?: boolean } | undefined;
     expect(editCall?.block).toBeUndefined();
     expect(editCall?.additionalContext).toContain("buildProfile");
+
+    // Switching to an inactive docs repo clears active workspace gating and ledger
+    const docsDir = makeTempDir("cg-int-docs-switch-");
+    writeFileSync(path.join(docsDir, "README.md"), "# Docs\n");
+    const docsCtx: OmpToolContext = { cwd: docsDir, ui: { notify: (msg) => notices.push(msg) } };
+    await emit("session_switch", {}, docsCtx);
+    await emit("before_agent_start", {}, docsCtx);
+
+    const gatedEdit = await emit(
+      "tool_call",
+      {
+        type: "tool_call",
+        toolName: "edit",
+        toolCallId: "e2",
+        input: { input: "[src/service.ts#A1B2]\nPUT 2.=2:\n+x" },
+      } satisfies OmpToolCallEvent,
+      docsCtx,
+    );
+    expect(gatedEdit).toBeUndefined();
+
+    await emit("session_shutdown", {}, docsCtx);
   });
 });

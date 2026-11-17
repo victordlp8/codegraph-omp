@@ -2,8 +2,7 @@ import { existsSync, statSync } from "node:fs";
 import * as path from "node:path";
 import { evaluateActivation } from "./activation";
 import type { CodeGraphOmpConfig } from "./config";
-import { type GraphDb, openGraphDb } from "./db";
-
+import { type GraphDb, type GraphDbStore, openGraphDb } from "./db";
 export interface CliExecResult {
   exitCode: number;
   stdout: string;
@@ -42,6 +41,26 @@ export interface PreRequestSyncOptions {
   dirtySinceLastSync: boolean;
   hasGraphNodes?: (dbPath: string) => boolean;
   runCli?: CliRunner;
+  store?: GraphDbStore;
+}
+
+export type CliResolution =
+  | { kind: "available"; command: string; version: string | null }
+  | { kind: "missing"; reason: string };
+
+export interface VersionProbeResult {
+  ok: boolean;
+  version: string | null;
+  command: string;
+  error?: string;
+}
+
+export interface ResolveCliOptions {
+  configuredBin?: string;
+  eagerProbe?: boolean;
+  which?: (cmd: string) => string | null;
+  exists?: (filePath: string) => boolean;
+  probeVersion?: (command: string) => Promise<VersionProbeResult>;
 }
 
 export async function defaultCliRunner(
@@ -81,6 +100,65 @@ export async function defaultCliRunner(
   }
 }
 
+export async function probeCodeGraphVersion(
+  command: string,
+  runner: CliRunner = defaultCliRunner,
+): Promise<VersionProbeResult> {
+  try {
+    const res = await runner(command, ["--version"], process.cwd(), 5000);
+    if (res.exitCode !== 0) {
+      return { ok: false, version: null, command, error: res.stderr.trim() || `Exited with code ${res.exitCode}` };
+    }
+    const trimmed = res.stdout.trim();
+    const match = trimmed.match(/(\d+\.\d+\.\d+(?:[-+][\w.]+)?)/);
+    return { ok: true, version: match?.[1] ?? (trimmed || null), command };
+  } catch (err) {
+    return {
+      ok: false,
+      version: null,
+      command,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export async function resolveCodeGraphCli(options: ResolveCliOptions = {}): Promise<CliResolution> {
+  const configured = options.configuredBin?.trim() || "auto";
+  const which = options.which ?? ((cmd: string) => Bun.which(cmd));
+  const checkExists = options.exists ?? existsSync;
+
+  let candidate: string | null = null;
+  if (configured === "auto") {
+    candidate = which("codegraph");
+    if (!candidate) {
+      return { kind: "missing", reason: "codegraph binary not found on PATH." };
+    }
+  } else {
+    const resolvedPath = path.isAbsolute(configured) ? configured : (which(configured) ?? configured);
+    if (!checkExists(resolvedPath)) {
+      return { kind: "missing", reason: `Configured codegraph binary not found at '${configured}'.` };
+    }
+    candidate = resolvedPath;
+  }
+
+  if (options.eagerProbe === false) {
+    return { kind: "available", command: candidate, version: null };
+  }
+
+  const probe = await (options.probeVersion ? options.probeVersion(candidate) : probeCodeGraphVersion(candidate));
+  if (!probe.ok) {
+    return {
+      kind: "missing",
+      reason: `Failed to execute '${candidate} --version': ${probe.error ?? "unknown error"}`,
+    };
+  }
+
+  return {
+    kind: "available",
+    command: probe.command,
+    version: probe.version,
+  };
+}
 export function hasWorkspaceChangesSinceSync(options: DirtyCheckOptions): DirtyCheckResult {
   if (options.dirtyFlag) {
     return { dirty: true, reason: "session-edit" };
@@ -120,11 +198,15 @@ export function hasWorkspaceChangesSinceSync(options: DirtyCheckOptions): DirtyC
 
 export async function runPreRequestSync(options: PreRequestSyncOptions): Promise<SyncOutcome> {
   const start = performance.now();
+  const store = options.store;
+  const hasGraphNodes =
+    options.hasGraphNodes ?? (store ? () => store.hasActiveNodes(options.cwd) : undefined);
+
   const activation = evaluateActivation({
     cwd: options.cwd,
     config: options.config,
     cliAvailable: true,
-    ...(options.hasGraphNodes ? { hasGraphNodes: options.hasGraphNodes } : {}),
+    ...(hasGraphNodes ? { hasGraphNodes } : {}),
   });
 
   if (activation.kind === "disabled" || activation.kind === "inactive") {
@@ -140,6 +222,7 @@ export async function runPreRequestSync(options: PreRequestSyncOptions): Promise
       if (res.exitCode !== 0) {
         return { kind: "failed", durationMs, error: res.stderr.trim() || `codegraph init exited ${res.exitCode}` };
       }
+      store?.invalidate(options.cwd);
       return { kind: "initialized", durationMs };
     } catch (err) {
       const durationMs = Math.round((performance.now() - start) * 100) / 100;
@@ -148,22 +231,34 @@ export async function runPreRequestSync(options: PreRequestSyncOptions): Promise
   }
 
   // activation.kind === "active"
-  const db = openGraphDb(options.cwd);
   let dirtyCheck: DirtyCheckResult;
-  if (!db) {
-    // Allow synthetic/custom DB checks in tests when hasGraphNodes is injected, or force sync if flag set
-    dirtyCheck = options.dirtySinceLastSync
-      ? { dirty: true, reason: "session-edit" }
-      : { dirty: false, reason: "clean" };
+  if (store) {
+    const entry = store.get(options.cwd);
+    dirtyCheck = entry
+      ? hasWorkspaceChangesSinceSync({
+          cwd: options.cwd,
+          db: entry.db,
+          dirtyFlag: options.dirtySinceLastSync,
+        })
+      : options.dirtySinceLastSync
+        ? { dirty: true, reason: "session-edit" }
+        : { dirty: false, reason: "clean" };
   } else {
-    try {
-      dirtyCheck = hasWorkspaceChangesSinceSync({
-        cwd: options.cwd,
-        db,
-        dirtyFlag: options.dirtySinceLastSync,
-      });
-    } finally {
-      db.close();
+    const db = openGraphDb(options.cwd);
+    if (!db) {
+      dirtyCheck = options.dirtySinceLastSync
+        ? { dirty: true, reason: "session-edit" }
+        : { dirty: false, reason: "clean" };
+    } else {
+      try {
+        dirtyCheck = hasWorkspaceChangesSinceSync({
+          cwd: options.cwd,
+          db,
+          dirtyFlag: options.dirtySinceLastSync,
+        });
+      } finally {
+        db.close();
+      }
     }
   }
 
@@ -180,9 +275,95 @@ export async function runPreRequestSync(options: PreRequestSyncOptions): Promise
     if (res.exitCode !== 0) {
       return { kind: "failed", durationMs, error: res.stderr.trim() || `codegraph sync exited ${res.exitCode}` };
     }
+    store?.invalidate(options.cwd);
     return { kind: "synced", durationMs };
   } catch (err) {
     const durationMs = Math.round((performance.now() - start) * 100) / 100;
     return { kind: "failed", durationMs, error: err instanceof Error ? err.message : String(err) };
   }
+}
+
+interface ScheduledTimer {
+  timer: ReturnType<typeof setTimeout>;
+  run: () => Promise<SyncOutcome>;
+}
+
+/**
+ * Coalesces post-edit background syncs with Pre-Request Sync barriers so
+ * concurrent edits trigger a single CLI sync and before_agent_start joins it.
+ */
+export class SyncCoordinator {
+  readonly #inflight = new Map<string, Promise<SyncOutcome>>();
+  readonly #timers = new Map<string, ScheduledTimer>();
+
+  #launchSync(root: string, options: PreRequestSyncOptions): Promise<SyncOutcome> {
+    const existing = this.#inflight.get(root);
+    if (existing) return existing;
+
+    const p = runPreRequestSync(options).finally(() => {
+      if (this.#inflight.get(root) === p) {
+        this.#inflight.delete(root);
+      }
+    });
+    this.#inflight.set(root, p);
+    return p;
+  }
+
+  schedulePostEditSync(
+    options: PreRequestSyncOptions,
+    onSynced?: (outcome: SyncOutcome) => void,
+    debounceMs = 15,
+  ): void {
+    const root = path.resolve(options.cwd);
+    const prev = this.#timers.get(root);
+    if (prev) clearTimeout(prev.timer);
+
+    const run = () =>
+      this.#launchSync(root, { ...options, dirtySinceLastSync: true }).then((outcome) => {
+        onSynced?.(outcome);
+        return outcome;
+      });
+
+    const timer = setTimeout(() => {
+      this.#timers.delete(root);
+      void run();
+    }, debounceMs);
+    timer.unref?.();
+    this.#timers.set(root, { timer, run });
+  }
+
+  async awaitPreRequestSync(options: PreRequestSyncOptions): Promise<SyncOutcome> {
+    const root = path.resolve(options.cwd);
+    const pendingTimer = this.#timers.get(root);
+    if (pendingTimer) {
+      clearTimeout(pendingTimer.timer);
+      this.#timers.delete(root);
+      return pendingTimer.run();
+    }
+    const inflight = this.#inflight.get(root);
+    if (inflight) {
+      return inflight;
+    }
+    return this.#launchSync(root, options);
+  }
+
+  dispose(cwd?: string): void {
+    if (cwd) {
+      const root = path.resolve(cwd);
+      const pending = this.#timers.get(root);
+      if (pending) {
+        clearTimeout(pending.timer);
+        this.#timers.delete(root);
+      }
+      return;
+    }
+    for (const pending of this.#timers.values()) {
+      clearTimeout(pending.timer);
+    }
+    this.#timers.clear();
+  }
+}
+
+export function createSyncCoordinator(): SyncCoordinator {
+  return new SyncCoordinator();
 }

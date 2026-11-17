@@ -3,8 +3,8 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { evaluateActivation, isSupportedCodeFile } from "../src/activation";
-import { resolveCodeGraphCli } from "../src/cli";
 import { DEFAULT_CONFIG } from "../src/config";
+import { resolveCodeGraphCli } from "../src/sync";
 
 const tempDirs: string[] = [];
 
@@ -34,7 +34,7 @@ describe("resolveCodeGraphCli", () => {
     const res = await resolveCodeGraphCli({
       configuredBin: "C:\\bin\\codegraph.cmd",
       exists: () => true,
-      probeVersion: async (cmd) => ({ ok: true, version: "1.6.2", command: cmd }),
+      probeVersion: async (cmd: string) => ({ ok: true, version: "1.6.2", command: cmd }),
     });
     expect(res).toEqual({
       kind: "available",
@@ -61,6 +61,25 @@ describe("resolveCodeGraphCli", () => {
     } else {
       expect(res.kind).toBe("missing");
     }
+  });
+
+  test("skips cold --version probe when eagerProbe is false", async () => {
+    let probed = false;
+    const res = await resolveCodeGraphCli({
+      configuredBin: "C:\\bin\\codegraph.cmd",
+      eagerProbe: false,
+      exists: () => true,
+      probeVersion: async (cmd: string) => {
+        probed = true;
+        return { ok: true, version: "1.6.2", command: cmd };
+      },
+    });
+    expect(probed).toBe(false);
+    expect(res).toEqual({
+      kind: "available",
+      command: "C:\\bin\\codegraph.cmd",
+      version: null,
+    });
   });
 });
 

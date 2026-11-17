@@ -22,7 +22,7 @@ Instead of relying on an LLM to remember passive MCP calls, `codegraph-omp` auto
   - `strict` (opt-in): Signature-aware (`0%` false positives on body-only edits); blocks signature/full-block/exported-symbol edits until callers are inspected via `read` or `codegraph_callers` / `codegraph_impact`.
 - **Three `essential` Tools (`loadMode: "essential"`)**:
   - `codegraph_explore` (daemon pipe/socket → `Bun.spawn` CLI fallback)
-  - `codegraph_impact` (daemon pipe/socket → `Bun.spawn` CLI fallback; unlocks `Strict` guardrail)
+  - `codegraph_impact` (sub-2 ms `bun:sqlite` transitive caller lookup; unlocks `Strict` guardrail)
   - `codegraph_callers` (sub-2 ms `bun:sqlite` read-only lookup; unlocks `Strict` guardrail)
 
 ---

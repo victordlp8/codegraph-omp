@@ -1,8 +1,7 @@
-import { Database } from "bun:sqlite";
-import { type Dirent, existsSync, readdirSync } from "node:fs";
+import { existsSync, readdirSync, type Dirent } from "node:fs";
 import * as path from "node:path";
 import type { CodeGraphOmpConfig } from "./config";
-
+import { getCodeGraphDbPath, openGraphDb } from "./db";
 /**
  * Symbol-extracting source file extensions supported by CodeGraph v1.6.x.
  * Deliberately excludes file-level-only formats (.yml, .yaml, .xml, .twig)
@@ -159,22 +158,14 @@ export function countSupportedCodeFiles(rootDir: string, limit: number): number 
   return count;
 }
 
-function defaultHasGraphNodes(dbPath: string): boolean {
-  let db: Database | null = null;
+function defaultHasGraphNodes(cwd: string): boolean {
+  const db = openGraphDb(cwd);
+  if (!db) return false;
   try {
-    db = new Database(dbPath, { readonly: true });
-    db.exec("PRAGMA busy_timeout = 5000;");
-    const row = db.query("SELECT COUNT(*) as cnt FROM nodes").get() as { cnt: number } | null;
-    return (row?.cnt ?? 0) > 0;
-  } catch {
-    return false;
+    return db.isActive();
   } finally {
-    db?.close();
+    db.close();
   }
-}
-
-export function getCodeGraphDbPath(cwd: string): string {
-  return path.join(cwd, ".codegraph", "codegraph.db");
 }
 
 export function evaluateActivation(options: ActivationOptions): ActivationDecision {
@@ -187,7 +178,7 @@ export function evaluateActivation(options: ActivationOptions): ActivationDecisi
 
   const dbPath = getCodeGraphDbPath(options.cwd);
   if (existsSync(dbPath)) {
-    const hasNodes = (options.hasGraphNodes ?? defaultHasGraphNodes)(dbPath);
+    const hasNodes = options.hasGraphNodes ? options.hasGraphNodes(dbPath) : defaultHasGraphNodes(options.cwd);
     if (!hasNodes) {
       return { kind: "inactive", reason: "no-nodes" };
     }

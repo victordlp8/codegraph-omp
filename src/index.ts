@@ -1,7 +1,8 @@
-import { resolveCodeGraphCli } from "./cli";
 import { type CodeGraphOmpConfig, DEFAULT_CONFIG, loadConfig } from "./config";
-import { openGraphDb } from "./db";
+import { closeDaemonConnections } from "./daemon-client";
+import { createGraphDbStore } from "./db";
 import {
+  countLinesFast,
   formatFindAugmentation,
   formatGrepAugmentation,
   formatReadAugmentation,
@@ -10,18 +11,18 @@ import {
 import { evaluateEditGuardrail } from "./guardrail";
 import { SessionLedger } from "./ledger";
 import type { OmpExtensionAPI, OmpToolContext } from "./omp-types";
-import { runPreRequestSync } from "./sync";
+import { createSyncCoordinator, probeCodeGraphVersion, resolveCodeGraphCli } from "./sync";
 import { registerCodeGraphTools } from "./tools";
-
 export default function codegraphOmpExtension(pi: OmpExtensionAPI): void {
   pi.setLabel("CodeGraph OMP");
 
   const ledger = new SessionLedger();
+  const dbStore = createGraphDbStore();
+  const syncCoordinator = createSyncCoordinator();
   let config: CodeGraphOmpConfig = { ...DEFAULT_CONFIG };
   let cliCommand: string | null = null;
   let cliChecked = false;
   let workspaceActive = false;
-
   const refreshConfigAndCli = async (cwd: string, ctx?: OmpToolContext): Promise<void> => {
     const loaded = loadConfig({ cwd });
     config = loaded.config;
@@ -35,7 +36,7 @@ export default function codegraphOmpExtension(pi: OmpExtensionAPI): void {
       return;
     }
 
-    const cli = await resolveCodeGraphCli({ configuredBin: config.codegraphBin });
+    const cli = await resolveCodeGraphCli({ configuredBin: config.codegraphBin, eagerProbe: false });
     cliChecked = true;
     if (cli.kind === "available") {
       cliCommand = cli.command;
@@ -55,6 +56,7 @@ export default function codegraphOmpExtension(pi: OmpExtensionAPI): void {
     getConfig: () => config,
     getCliCommand: () => cliCommand,
     ledger,
+    store: dbStore,
   });
 
   pi.on("session_start", async (_event, ctx) => {
@@ -66,10 +68,14 @@ export default function codegraphOmpExtension(pi: OmpExtensionAPI): void {
 
   pi.on("session_clear", async () => {
     ledger.reset();
+    syncCoordinator.dispose();
+    dbStore.closeAll();
   });
 
   pi.on("session_switch", async (_event, ctx) => {
     ledger.reset();
+    syncCoordinator.dispose();
+    dbStore.closeAll();
     cliChecked = false;
     workspaceActive = false;
     await refreshConfigAndCli(ctx.cwd, ctx);
@@ -77,6 +83,9 @@ export default function codegraphOmpExtension(pi: OmpExtensionAPI): void {
 
   pi.on("session_shutdown", async () => {
     ledger.reset();
+    syncCoordinator.dispose();
+    dbStore.closeAll();
+    closeDaemonConnections();
     workspaceActive = false;
   });
 
@@ -90,11 +99,12 @@ export default function codegraphOmpExtension(pi: OmpExtensionAPI): void {
         return;
       }
 
-      const sync = await runPreRequestSync({
+      const sync = await syncCoordinator.awaitPreRequestSync({
         cwd: ctx.cwd,
         config,
         cliCommand,
         dirtySinceLastSync: ledger.dirtySinceLastSync,
+        store: dbStore,
       });
 
       if (sync.kind === "fresh" || sync.kind === "initialized" || sync.kind === "synced") {
@@ -103,10 +113,20 @@ export default function codegraphOmpExtension(pi: OmpExtensionAPI): void {
       } else if (sync.kind === "skipped") {
         workspaceActive = false;
       } else {
+        const probe = await probeCodeGraphVersion(cliCommand);
+        if (!probe.ok) {
+          const failedCmd = cliCommand;
+          cliCommand = null;
+          workspaceActive = false;
+          if (ledger.markWarnedMissingCli()) {
+            const notice = `codegraph-omp inactive (Failed to execute '${failedCmd} --version': ${probe.error ?? "unknown error"}). Install @colbymchenry/codegraph to enable AST augmentation.`;
+            pi.logger.info(`[codegraph-omp] ${notice}`);
+            ctx?.ui?.notify?.(notice, "info");
+          }
+          return;
+        }
         pi.logger.warn(`[codegraph-omp] Pre-Request Sync failed (${sync.error}); proceeding fail-open.`);
-        const db = openGraphDb(ctx.cwd);
-        workspaceActive = db ? db.isActive() : false;
-        db?.close();
+        workspaceActive = dbStore.hasActiveNodes(ctx.cwd);
       }
     } catch (err) {
       pi.logger.warn(`[codegraph-omp] before_agent_start error: ${err instanceof Error ? err.message : String(err)}`);
@@ -118,11 +138,8 @@ export default function codegraphOmpExtension(pi: OmpExtensionAPI): void {
       if (!config.enabled || !workspaceActive) return;
       if (event.toolName !== "edit" && event.toolName !== "ast_edit") return;
 
-      const db = openGraphDb(ctx.cwd);
-      if (!db) return;
-      try {
-        if (!db.isActive()) return;
-        const evalRes = evaluateEditGuardrail({
+      const evalRes = dbStore.withActive(ctx.cwd, (db) =>
+        evaluateEditGuardrail({
           db,
           cwd: ctx.cwd,
           toolName: event.toolName,
@@ -130,15 +147,14 @@ export default function codegraphOmpExtension(pi: OmpExtensionAPI): void {
           mode: config.guardrailMode,
           ledger,
           maxCallers: config.maxCallers,
-        });
-        if (evalRes.block) {
-          return { block: true, reason: evalRes.reason ?? "Blocked by CodeGraph Impact Guardrail" };
-        }
-        if (evalRes.additionalContext) {
-          return { additionalContext: evalRes.additionalContext };
-        }
-      } finally {
-        db.close();
+        }),
+      );
+      if (!evalRes) return;
+      if (evalRes.block) {
+        return { block: true, reason: evalRes.reason ?? "Blocked by CodeGraph Impact Guardrail" };
+      }
+      if (evalRes.additionalContext) {
+        return { additionalContext: evalRes.additionalContext };
       }
     } catch (err) {
       // Fail-open: never allow an unexpected exception to trip OMP's fail-closed tool_call guard
@@ -153,6 +169,23 @@ export default function codegraphOmpExtension(pi: OmpExtensionAPI): void {
 
       if ((event.toolName === "edit" || event.toolName === "ast_edit" || event.toolName === "write") && !event.isError) {
         ledger.markDirty();
+        if (workspaceActive && cliCommand) {
+          syncCoordinator.schedulePostEditSync(
+            {
+              cwd: ctx.cwd,
+              config,
+              cliCommand,
+              dirtySinceLastSync: true,
+              store: dbStore,
+            },
+            (outcome) => {
+              if (outcome.kind === "fresh" || outcome.kind === "synced" || outcome.kind === "initialized") {
+                ledger.clearDirty();
+                workspaceActive = true;
+              }
+            },
+          );
+        }
         return;
       }
 
@@ -163,17 +196,12 @@ export default function codegraphOmpExtension(pi: OmpExtensionAPI): void {
         ledger.markFileInspected(relPath);
 
         if (!workspaceActive) return;
-        const db = openGraphDb(ctx.cwd);
-        if (!db) return;
-        try {
-          if (!db.isActive()) return;
-          const firstText = event.content.find((c) => c.type === "text" && typeof c.text === "string")?.text ?? "";
-          const lineCount = firstText.length > 0 ? firstText.split(/\r?\n/).length : 0;
-          const aug = formatReadAugmentation({ db, relPath, lineCount, config, ledger });
-          if (aug) return { additionalContext: aug };
-        } finally {
-          db.close();
-        }
+        const firstText = event.content.find((c) => c.type === "text" && typeof c.text === "string")?.text ?? "";
+        const lineCount = countLinesFast(firstText);
+        const aug = dbStore.withActive(ctx.cwd, (db) =>
+          formatReadAugmentation({ db, relPath, lineCount, config, ledger }),
+        );
+        if (aug) return { additionalContext: aug };
         return;
       }
 
@@ -182,34 +210,24 @@ export default function codegraphOmpExtension(pi: OmpExtensionAPI): void {
       if (event.toolName === "grep" && !event.isError) {
         const pattern = typeof event.input.pattern === "string" ? event.input.pattern : "";
         if (!pattern) return;
-        const db = openGraphDb(ctx.cwd);
-        if (!db) return;
-        try {
-          if (!db.isActive()) return;
-          const aug = formatGrepAugmentation({ db, pattern, config });
-          if (aug) return { additionalContext: aug };
-        } finally {
-          db.close();
-        }
+        const aug = dbStore.withActive(ctx.cwd, (db) =>
+          formatGrepAugmentation({ db, pattern, config }),
+        );
+        if (aug) return { additionalContext: aug };
         return;
       }
 
       if (event.toolName === "find") {
-        const db = openGraphDb(ctx.cwd);
-        if (!db) return;
-        try {
-          if (!db.isActive()) return;
-          const aug = formatFindAugmentation({
+        const aug = dbStore.withActive(ctx.cwd, (db) =>
+          formatFindAugmentation({
             db,
             input: event.input,
             details: event.details,
             isError: event.isError,
             config,
-          });
-          if (aug) return { additionalContext: aug };
-        } finally {
-          db.close();
-        }
+          }),
+        );
+        if (aug) return { additionalContext: aug };
       }
     } catch (err) {
       pi.logger.warn(`[codegraph-omp] tool_result skipped: ${err instanceof Error ? err.message : String(err)}`);

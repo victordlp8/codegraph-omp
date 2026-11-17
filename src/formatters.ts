@@ -1,7 +1,7 @@
 import * as path from "node:path";
 import { isSupportedCodeFile } from "./activation";
 import type { CodeGraphOmpConfig } from "./config";
-import type { GraphDb } from "./db";
+import type { GraphDb, GraphEdgeRow } from "./db";
 import type { SessionLedger } from "./ledger";
 
 const GENERIC_IDENTIFIERS: Readonly<Record<string, true>> = {
@@ -56,6 +56,49 @@ export function normalizeRepoRelativePath(cwd: string, rawPath: string): string 
   return rel;
 }
 
+export function normalizeRepoPattern(cwd: string, raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || (/^[a-z]+:\/\//i.test(trimmed) && !/^[A-Za-z]:/.test(trimmed))) return null;
+  const normalizedInput = trimmed.replace(/\\/g, "/");
+  if (normalizedInput === "." || normalizedInput === "./") return ".";
+  if (/[*?[{]/.test(normalizedInput)) {
+    const absResolved = path.isAbsolute(normalizedInput)
+      ? path.relative(path.resolve(cwd), path.resolve(normalizedInput)).replace(/\\/g, "/")
+      : normalizedInput.replace(/^\.\//, "");
+    const clean = absResolved.replace(/\/+$/, "");
+    if (!clean || clean.startsWith("..") || path.isAbsolute(clean)) return null;
+    return clean;
+  }
+  const absRoot = path.resolve(cwd);
+  const absTarget = path.isAbsolute(trimmed) ? path.resolve(trimmed) : path.resolve(cwd, trimmed);
+  if (absTarget === absRoot) return ".";
+  return normalizeRepoRelativePath(cwd, trimmed);
+}
+
+export function countLinesFast(text: string): number {
+  if (!text) return 0;
+  let count = 1;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) count++;
+  }
+  return count;
+}
+
+export function formatEdgeList(
+  edges: readonly GraphEdgeRow[],
+  maxItems: number,
+  countOverflow = false,
+): string {
+  if (edges.length === 0) return "";
+  const shown = edges
+    .slice(0, maxItems)
+    .map((c) => `${c.name}@${c.filePath}:${c.line}${c.provenance === "heuristic" ? "[dyn]" : ""}`)
+    .join(", ");
+  if (edges.length <= maxItems) return shown;
+  const suffix = countOverflow ? `+${edges.length - maxItems} more` : "+more";
+  return `${shown} (${suffix})`;
+}
+
 function capChars(text: string, maxTokens: number): string {
   const limit = Math.max(120, maxTokens * 4);
   if (text.length <= limit) return text;
@@ -84,21 +127,11 @@ export function formatReadAugmentation(options: ReadAugmentationOptions): string
     const callees = db.getExternalCallees(node.id, relPath, config.maxCallees + 1);
     if (callers.length === 0 && callees.length === 0) continue;
 
-    const callerText = callers
-      .slice(0, config.maxCallers)
-      .map((c) => `${c.name}@${c.filePath}:${c.line}${c.provenance === "heuristic" ? "[dyn]" : ""}`)
-      .join(", ");
-    const extraCallers = callers.length > config.maxCallers ? " (+more)" : "";
-
-    const calleeText = callees
-      .slice(0, config.maxCallees)
-      .map((c) => `${c.name}@${c.filePath}:${c.line}`)
-      .join(", ");
-    const extraCallees = callees.length > config.maxCallees ? " (+more)" : "";
-
+    const callerText = formatEdgeList(callers, config.maxCallers);
+    const calleeText = formatEdgeList(callees, config.maxCallees);
     const parts: string[] = [`${node.kind} ${node.name} (L${node.startLine}-${node.endLine})`];
-    if (callerText) parts.push(`callers: ${callerText}${extraCallers}`);
-    if (calleeText) parts.push(`calls: ${calleeText}${extraCallees}`);
+    if (callerText) parts.push(`callers: ${callerText}`);
+    if (calleeText) parts.push(`calls: ${calleeText}`);
     const entry = `- ${parts.join(" | ")}`;
 
     if (lines.length > 0 && currentLength + entry.length + 1 > maxChars) break;
@@ -122,13 +155,9 @@ export function formatGrepAugmentation(options: GrepAugmentationOptions): string
   const lines: string[] = [`[CodeGraph symbol disambiguation for '${pattern}']`];
   for (const def of defs) {
     const callers = db.getAllCallers(def.id, config.maxCallers + 1);
-    const shownCallers = callers
-      .slice(0, config.maxCallers)
-      .map((c) => `${c.name}@${c.filePath}:${c.line}${c.provenance === "heuristic" ? "[dyn]" : ""}`)
-      .join(", ");
-    const extra = callers.length > config.maxCallers ? " (+more)" : "";
+    const shownCallers = formatEdgeList(callers, config.maxCallers);
     const sig = def.signature ? ` (${def.signature})` : "";
-    const callerPart = shownCallers ? ` | AST callers: ${shownCallers}${extra}` : "";
+    const callerPart = shownCallers ? ` | AST callers: ${shownCallers}` : "";
     lines.push(`- def: ${def.kind} ${def.name} at ${def.filePath}:${def.startLine}${sig}${callerPart}`);
   }
 
@@ -228,12 +257,8 @@ export function formatFindAugmentation(options: FindAugmentationOptions): string
       if (callerEntries >= 4) break;
       const callers = db.getExternalCallers(node.id, hit.rel, Math.min(4, config.maxCallers) + 1);
       if (callers.length === 0) continue;
-      const callerStr = callers
-        .slice(0, Math.min(4, config.maxCallers))
-        .map((c) => `${c.name}@${c.filePath}:${c.line}${c.provenance === "heuristic" ? "[dyn]" : ""}`)
-        .join(", ");
-      const extra = callers.length > Math.min(4, config.maxCallers) ? " (+more)" : "";
-      lines.push(`- callers of ${node.name} (${hit.rel}:${node.startLine}): ${callerStr}${extra}`);
+      const callerStr = formatEdgeList(callers, Math.min(4, config.maxCallers));
+      lines.push(`- callers of ${node.name} (${hit.rel}:${node.startLine}): ${callerStr}`);
       callerEntries++;
     }
   }

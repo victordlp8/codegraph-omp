@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { openGraphDb } from "../src/db";
+import { createGraphDbStore, openGraphDb } from "../src/db";
 
 const tempDirs: string[] = [];
 
@@ -98,6 +98,50 @@ describe("openGraphDb (bun:sqlite readonly)", () => {
       expect(fallback.some((n) => n.name === "loadUserProfile")).toBe(true);
     } finally {
       db.close();
+    }
+  });
+
+  test("GraphDbStore caches active handles across reads, invalidates cleanly, and computes multi-hop impact", () => {
+    const dir = makeTempDir("cg-db-store-");
+    mkdirSync(path.join(dir, "src"), { recursive: true });
+    writeFileSync(path.join(dir, "src", "repo.ts"), "export function fetchUserById(id: string) { return { id }; }\n");
+    writeFileSync(
+      path.join(dir, "src", "service.ts"),
+      "import { fetchUserById } from './repo';\nexport function loadUserProfile(id: string) { return fetchUserById(id); }\n",
+    );
+    writeFileSync(
+      path.join(dir, "src", "controller.ts"),
+      "import { loadUserProfile } from './service';\nexport function handleGetProfile(id: string) { return loadUserProfile(id); }\n",
+    );
+
+    const cg = Bun.which("codegraph")!;
+    expect(Bun.spawnSync([cg, "init", "-y"], { cwd: dir }).exitCode).toBe(0);
+
+    const store = createGraphDbStore();
+    try {
+      const first = store.get(dir);
+      const second = store.get(dir);
+      expect(first).not.toBeNull();
+      expect(second).not.toBeNull();
+      expect(second!.db).toBe(first!.db);
+      expect(store.hasActiveNodes(dir)).toBe(true);
+
+      const impact = store.withActive(dir, (db) => db.getImpactSummary("fetchUserById", "src/repo.ts"));
+      expect(impact).not.toBeNull();
+      expect(impact!.length).toBe(1);
+      expect(impact![0]!.depths.some((d) => d.depth === 1 && d.callers.some((c) => c.name === "loadUserProfile"))).toBe(
+        true,
+      );
+      expect(impact![0]!.depths.some((d) => d.depth === 2 && d.callers.some((c) => c.name === "handleGetProfile"))).toBe(
+        true,
+      );
+
+      store.invalidate(dir);
+      const reopened = store.get(dir);
+      expect(reopened).not.toBeNull();
+      expect(reopened!.db).not.toBe(first!.db);
+    } finally {
+      store.closeAll();
     }
   });
 });

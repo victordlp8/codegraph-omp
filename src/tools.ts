@@ -1,7 +1,8 @@
 import * as path from "node:path";
 import type { CodeGraphOmpConfig } from "./config";
 import { callCodeGraphToolWithFallback } from "./daemon-client";
-import { openGraphDb } from "./db";
+import { type GraphDb, type GraphDbStore, openGraphDb } from "./db";
+import { formatEdgeList } from "./formatters";
 import type { SessionLedger } from "./ledger";
 import type { OmpExtensionAPI, OmpToolExecResult } from "./omp-types";
 import type { CliRunner } from "./sync";
@@ -10,9 +11,9 @@ export interface RegisterToolsDeps {
   getConfig: () => CodeGraphOmpConfig;
   getCliCommand: () => string | null;
   ledger: SessionLedger;
+  store?: GraphDbStore;
   runCli?: CliRunner;
 }
-
 function readOptionalString(params: Record<string, unknown>, key: string): string | undefined {
   const val = params[key];
   if (typeof val !== "string") return undefined;
@@ -35,6 +36,27 @@ function inactiveResult(root: string, reason: string): OmpToolExecResult {
     ],
     details: { active: false, reason, projectPath: root },
   };
+}
+
+function withActiveDb<T>(
+  root: string,
+  store: GraphDbStore | undefined,
+  fn: (db: GraphDb) => T,
+): { foundDb: boolean; active: boolean; value?: T } {
+  if (store) {
+    const entry = store.get(root);
+    if (!entry) return { foundDb: false, active: false };
+    if (!entry.active) return { foundDb: true, active: false };
+    return { foundDb: true, active: true, value: fn(entry.db) };
+  }
+  const db = openGraphDb(root);
+  if (!db) return { foundDb: false, active: false };
+  try {
+    if (!db.isActive()) return { foundDb: true, active: false };
+    return { foundDb: true, active: true, value: fn(db) };
+  } finally {
+    db.close();
+  }
 }
 
 export function registerCodeGraphTools(pi: OmpExtensionAPI, deps: RegisterToolsDeps): void {
@@ -61,11 +83,9 @@ export function registerCodeGraphTools(pi: OmpExtensionAPI, deps: RegisterToolsD
         };
       }
 
-      const db = openGraphDb(root);
-      const active = db ? db.isActive() : false;
-      db?.close();
-      if (!active) {
-        return inactiveResult(root, db ? "no indexed symbols" : "index missing");
+      const check = withActiveDb(root, deps.store, () => true);
+      if (!check.active) {
+        return inactiveResult(root, check.foundDb ? "no indexed symbols" : "index missing");
       }
 
       const cli = deps.getCliCommand();
@@ -121,48 +141,54 @@ export function registerCodeGraphTools(pi: OmpExtensionAPI, deps: RegisterToolsD
       }
       const file = readOptionalString(params, "file");
 
-      const db = openGraphDb(root);
-      if (!db || !db.isActive()) {
-        db?.close();
-        return inactiveResult(root, db ? "no indexed symbols" : "index missing");
-      }
-      const matched = db.getDefinitionsByName(symbol, 4);
-      for (const node of matched) {
-        deps.ledger.markSymbolQueried(node.id, node.name);
-      }
-      deps.ledger.markSymbolQueried("", symbol);
-      db.close();
-
-      const cli = deps.getCliCommand();
-      if (!cli) {
-        return inactiveResult(root, "codegraph CLI missing");
-      }
-
-      const cliArgs = ["impact", "-p", root];
-      if (file) cliArgs.push("-f", file);
-      cliArgs.push(symbol);
-
-      const res = await callCodeGraphToolWithFallback({
-        projectRoot: root,
-        toolName: "codegraph_impact",
-        args: { symbol, ...(file ? { file } : {}), projectPath: root },
-        cliCommand: cli,
-        cliArgs,
-        timeoutMs: deps.getConfig().syncTimeoutMs,
-        ...(deps.runCli ? { runCli: deps.runCli } : {}),
+      const maxCallers = deps.getConfig().maxCallers;
+      const lookup = withActiveDb(root, deps.store, (db) => {
+        const summaries = db.getImpactSummary(symbol, file, 3, maxCallers + 15);
+        for (const entry of summaries) {
+          deps.ledger.markSymbolQueried(entry.definition.id, entry.definition.name);
+        }
+        deps.ledger.markSymbolQueried("", symbol);
+        return summaries;
       });
 
-      if (!res.ok) {
+      if (!lookup.active || !lookup.value) {
+        return inactiveResult(root, lookup.foundDb ? "no indexed symbols" : "index missing");
+      }
+
+      const summaries = lookup.value;
+      if (summaries.length === 0) {
         return {
-          content: [{ type: "text", text: `codegraph_impact failed: ${res.error}` }],
-          details: { projectPath: root, source: res.source },
-          isError: true,
+          content: [{ type: "text", text: `No indexed impact targets found for '${symbol}'.` }],
+          details: { projectPath: root, definitions: 0, affectedFiles: 0, source: "sqlite" },
         };
       }
 
+      const allAffectedFiles = new Set<string>();
+      const lines: string[] = [];
+      for (const s of summaries) {
+        const sig = s.definition.signature ? ` (${s.definition.signature})` : "";
+        lines.push(`${s.definition.kind} ${s.definition.name} — ${s.definition.filePath}:${s.definition.startLine}${sig}`);
+        for (const f of s.affectedFiles) allAffectedFiles.add(f);
+        if (s.depths.length === 0) {
+          lines.push("  callers: none");
+          continue;
+        }
+        lines.push(
+          `  affected files (${s.affectedFiles.length}): ${s.affectedFiles.slice(0, 8).join(", ")}${s.affectedFiles.length > 8 ? " (+more)" : ""}`,
+        );
+        for (const hop of s.depths) {
+          lines.push(`  depth ${hop.depth}: ${formatEdgeList(hop.callers, maxCallers)}`);
+        }
+      }
+
       return {
-        content: [{ type: "text", text: res.text || `No impact callers found for '${symbol}'.` }],
-        details: { projectPath: root, source: res.source },
+        content: [{ type: "text", text: lines.join("\n") }],
+        details: {
+          projectPath: root,
+          definitions: summaries.length,
+          affectedFiles: allAffectedFiles.size,
+          source: "sqlite",
+        },
       };
     },
   });
@@ -192,13 +218,7 @@ export function registerCodeGraphTools(pi: OmpExtensionAPI, deps: RegisterToolsD
       const fileFilter = readOptionalString(params, "file")?.replace(/\\/g, "/");
       const maxCallers = Math.max(1, Math.min(25, readOptionalNumber(params, "limit") ?? deps.getConfig().maxCallers));
 
-      const db = openGraphDb(root);
-      if (!db || !db.isActive()) {
-        db?.close();
-        return inactiveResult(root, db ? "no indexed symbols" : "index missing");
-      }
-
-      try {
+      const lookup = withActiveDb(root, deps.store, (db) => {
         let defs = db.getDefinitionsByName(symbol, 8);
         if (fileFilter) {
           const filtered = defs.filter((d) => d.filePath.endsWith(fileFilter));
@@ -206,38 +226,37 @@ export function registerCodeGraphTools(pi: OmpExtensionAPI, deps: RegisterToolsD
         }
         if (defs.length === 0) {
           deps.ledger.markSymbolQueried("", symbol);
-          return {
-            content: [{ type: "text", text: `No indexed definitions found for '${symbol}'.` }],
-            details: { projectPath: root, definitions: 0 },
-          };
+          return { definitions: 0, text: `No indexed definitions found for '${symbol}'.` };
         }
 
         const lines: string[] = [];
         for (const def of defs.slice(0, 4)) {
           deps.ledger.markSymbolQueried(def.id, def.name);
           const callers = db.getAllCallers(def.id, maxCallers + 1);
-          const shown = callers.slice(0, maxCallers);
-          const extra = callers.length > maxCallers ? " (+more)" : "";
           const sig = def.signature ? ` (${def.signature})` : "";
           lines.push(`${def.kind} ${def.name} — ${def.filePath}:${def.startLine}${sig}`);
-          if (shown.length === 0) {
+          if (callers.length === 0) {
             lines.push("  callers: none");
           } else {
-            const formatted = shown.map(
-              (c) => `${c.name}@${c.filePath}:${c.line}${c.provenance === "heuristic" ? "[dyn]" : ""}`,
-            );
-            lines.push(`  callers: ${formatted.join(", ")}${extra}`);
+            lines.push(`  callers: ${formatEdgeList(callers, maxCallers)}`);
           }
         }
         deps.ledger.markSymbolQueried("", symbol);
+        return { definitions: defs.length, text: lines.join("\n") };
+      });
 
-        return {
-          content: [{ type: "text", text: lines.join("\n") }],
-          details: { projectPath: root, definitions: defs.length, source: "sqlite" },
-        };
-      } finally {
-        db.close();
+      if (!lookup.active || !lookup.value) {
+        return inactiveResult(root, lookup.foundDb ? "no indexed symbols" : "index missing");
       }
+
+      return {
+        content: [{ type: "text", text: lookup.value.text }],
+        details: {
+          projectPath: root,
+          definitions: lookup.value.definitions,
+          ...(lookup.value.definitions > 0 ? { source: "sqlite" } : {}),
+        },
+      };
     },
   });
 }
