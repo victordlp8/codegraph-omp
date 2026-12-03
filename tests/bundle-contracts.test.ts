@@ -62,6 +62,7 @@ describe("dist/index.js compiled bundle contracts", () => {
 
     const ctx: OmpToolContext = { cwd: dir, ui: { notify: (m) => notices.push(m) } };
     await emit("session_start", {}, ctx);
+    try {
     await emit("before_agent_start", {}, ctx);
 
     // Cold auto-init happened automatically (>=5 files)
@@ -93,8 +94,51 @@ describe("dist/index.js compiled bundle contracts", () => {
         isError: false,
       } satisfies OmpToolResultEvent,
       ctx,
-    )) as { additionalContext?: string } | undefined;
+    )) as { additionalContext?: string; content?: unknown } | undefined;
     expect(readOut?.additionalContext).toContain("computeTax");
+    expect(readOut?.content).toBeUndefined();
+
+    // Grep computeTax -> triggers Structural Augmentation via additionalContext
+    const grepOut = (await emit(
+      "tool_result",
+      {
+        type: "tool_result",
+        toolName: "grep",
+        toolCallId: "g1",
+        input: { pattern: "computeTax" },
+        content: [{ type: "text", text: "src/core.ts:1: export function computeTax" }],
+        details: undefined,
+        isError: false,
+      } satisfies OmpToolResultEvent,
+      ctx,
+    )) as { additionalContext?: string; content?: unknown } | undefined;
+    expect(grepOut?.additionalContext).toContain("computeTax");
+    expect(grepOut?.additionalContext).toContain("consumer-1.ts");
+    expect(grepOut?.content).toBeUndefined();
+
+    // Find computeTax -> triggers Structural Augmentation via additionalContext
+    const findOut = (await emit(
+      "tool_result",
+      {
+        type: "tool_result",
+        toolName: "find",
+        toolCallId: "f1",
+        input: { query: "computeTax" },
+        content: [{ type: "text", text: "src/core.ts:1-4 0.9 computeTax" }],
+        details: {
+          coverage: "complete",
+          hits: [
+            { rel: "src/core.ts", ranges: [{ start: 1, end: 4 }] },
+            { rel: "src/consumer-1.ts", ranges: [{ start: 1, end: 5 }] },
+          ],
+        },
+        isError: false,
+      } satisfies OmpToolResultEvent,
+      ctx,
+    )) as { additionalContext?: string; content?: unknown } | undefined;
+    expect(findOut?.additionalContext).toContain("computeTax");
+    expect(findOut?.additionalContext).toContain("consumer-1.ts");
+    expect(findOut?.content).toBeUndefined();
 
     // Strict blocks signature edit before callers are inspected
     const blocked = (await emit(
@@ -124,7 +168,9 @@ describe("dist/index.js compiled bundle contracts", () => {
       ctx,
     )) as { block?: boolean } | undefined;
     expect(unblocked?.block).not.toBe(true);
-    await emit("session_shutdown", {}, ctx);
+    } finally {
+      await emit("session_shutdown", {}, ctx);
+    }
   });
 
   test("Graceful Degradation on Markdown-only repo and one-time notice fail-open when CLI missing", async () => {

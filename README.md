@@ -2,7 +2,7 @@
 
 A CodeGraph structural intelligence extension for OhMyPi (OMP >=18.20.2 on Bun >=1.4.4).
 
-`codegraph-omp` syncs the workspace graph before each turn, attaches compact AST topology to native `read`, `grep`, and `find` results via `additionalContext`, protects `EditStore` / Hashline (`enforceSeenLines`), enforces an impact guardrail on `edit` and `ast_edit`, and registers three `essential` tools (`codegraph_explore`, `codegraph_impact`, `codegraph_callers`). On small or non-code repositories, it degrades to a no-op.
+`codegraph-omp` syncs the workspace graph before each turn, injects compact AST topology into `additionalContext` for `read`, `grep`, and `find` without touching `EditStore` / Hashline (`enforceSeenLines`), enforces an impact guardrail on `edit` and `ast_edit`, and registers three `essential` tools (`codegraph_explore`, `codegraph_impact`, `codegraph_callers`). On small or non-code repositories, it degrades to a no-op.
 
 ## Features
 
@@ -10,7 +10,7 @@ A CodeGraph structural intelligence extension for OhMyPi (OMP >=18.20.2 on Bun >
 
 **Graceful degradation.** Skips auto-initialization below `autoInitThreshold` (default `5` supported symbol-extracting source files; excludes `.md`, `.yaml`, `.xml`, and similar non-code formats). Workspaces with `nodeCount === 0` stay inactive with zero hooks and zero extra tokens. If `codegraph` is missing from `PATH`, the extension emits one session notice and skips sync/CLI calls.
 
-**Structural augmentation (`tool_result.additionalContext`).**
+**Structural augmentation (`additionalContext`).**
 - `read` attaches incoming callers and outgoing callees for files with at least 30 lines, capped at `maxCallers=10`, `maxCallees=8`, and `maxTokens<=500`. Results are deduplicated per session by `(nodeId, content_hash)` without modifying `EditStore` `[PATH#TAG]` lines.
 - `grep` adds AST definition and caller disambiguation for exact unique identifiers (`>= 4` chars, 1 to 3 definitions), ignoring regexes, literals, and generic names like `get` or `run`.
 - `find` (`jfind`) connects `@judge` `event.details.hits` through CodeGraph, recovering callers and imports excluded by `PASSAGE_CRITERIA.no`, and falls back to `name_segment_vocab` / `nodes_fts` if `judge` times out.
