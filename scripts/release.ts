@@ -106,18 +106,27 @@ function runChecks(run: RunFn): void {
 }
 
 export function packRelease(run: RunFn = defaultRun): { tgzPath: string; shaPath: string } {
-	mkdirSync(RELEASE_DIR, { recursive: true });
-	const before = new Set(readdirSync(RELEASE_DIR));
+	const pkg = readPackageJson();
+	const pkgName = String(pkg.name ?? "").trim();
+	if (!pkgName) throw new Error("Missing package.json name");
+	const expectedTgz = `${pkgName.replace(/^@/, "").replace(/\//g, "-")}-${String(pkg.version).trim()}.tgz`;
 
-	run(["bun", "pm", "pack", "--destination", RELEASE_DIR], { inherit: true });
-
-	const after = readdirSync(RELEASE_DIR);
-	const tgz = after.find(f => f.endsWith(".tgz") && !before.has(f)) ?? after.find(f => f.endsWith(".tgz"));
-	if (!tgz) throw new Error("Missing packed tarball in .release/");
-
-	const tgzPath = join(RELEASE_DIR, tgz);
-	const hash = new Bun.CryptoHasher("sha256").update(readFileSync(tgzPath)).digest("hex");
+	const tgzPath = join(RELEASE_DIR, expectedTgz);
 	const shaPath = `${tgzPath}.sha256`;
+	if (existsSync(tgzPath)) {
+		throw new Error(`Refusing to overwrite existing release artifact: ${tgzPath}`);
+	}
+	if (existsSync(shaPath)) {
+		throw new Error(`Refusing to overwrite existing release artifact: ${shaPath}`);
+	}
+
+	mkdirSync(RELEASE_DIR, { recursive: true });
+	run(["bun", "pm", "pack", "--destination", RELEASE_DIR], { inherit: true });
+	if (!existsSync(tgzPath)) {
+		throw new Error(`Missing expected packed tarball ${RELEASE_DIR}/${expectedTgz}`);
+	}
+	const tgz = expectedTgz;
+	const hash = new Bun.CryptoHasher("sha256").update(readFileSync(tgzPath)).digest("hex");
 	writeFileSync(shaPath, `${hash}  ${tgz}\n`);
 	console.log(`Packed ${RELEASE_DIR}/${tgz} (sha256: ${hash})`);
 	return { tgzPath, shaPath };
@@ -180,35 +189,53 @@ export function publishRelease(
 			);
 		}
 	}
+	const releaseView = run(["gh", "release", "view", tag, "--repo", repoSlug, "--json", "tagName"], {
+		allowFail: true,
+	});
+	if (releaseView.exitCode === 0) {
+		throw new Error(`Release ${tag} already exists on ${repoSlug}. Inspect it before uploading or replacing assets.`);
+	}
+	const viewDetail = (releaseView.stderr || releaseView.stdout).trim();
+	if (!/release not found/i.test(viewDetail)) {
+		throw new Error(
+			`Could not check existing GitHub release ${tag} on ${repoSlug}: ${viewDetail || `exit code ${releaseView.exitCode}`}`,
+		);
+	}
 
 	const origPkgRaw = readFileSync("package.json", "utf8");
 	const hasLock = existsSync("bun.lock");
 	const origLockRaw = hasLock ? readFileSync("bun.lock", "utf8") : "";
 
-	if (currentVer !== targetVer) {
-		pkg.version = targetVer;
-		if (pkg.omp && typeof pkg.omp === "object" && pkg.omp.version !== undefined) {
-			pkg.omp.version = targetVer;
+	const releaseFiles = ["package.json", ...(hasLock ? ["bun.lock"] : [])];
+	let stagedReleaseFiles = false;
+	try {
+		if (currentVer !== targetVer) {
+			pkg.version = targetVer;
+			if (pkg.omp && typeof pkg.omp === "object" && pkg.omp.version !== undefined) {
+				pkg.omp.version = targetVer;
+			}
+			writeFileSync("package.json", `${JSON.stringify(pkg, null, 2)}\n`);
+			if (hasLock) {
+				run(["bun", "install", "--lockfile-only"], { inherit: true });
+			}
 		}
-		writeFileSync("package.json", `${JSON.stringify(pkg, null, 2)}\n`);
-		if (hasLock) {
-			run(["bun", "install", "--lockfile-only"], { inherit: true });
-		}
-	}
 
-	const dirtyFiles = run(["git", "status", "--porcelain", "package.json", ...(hasLock ? ["bun.lock"] : [])]).stdout.trim();
-	if (dirtyFiles !== "") {
-		try {
+		const dirtyFiles = run(["git", "status", "--porcelain", ...releaseFiles]).stdout.trim();
+		if (dirtyFiles !== "") {
 			runChecks(run);
-		} catch (err) {
-			writeFileSync("package.json", origPkgRaw);
-			if (hasLock) writeFileSync("bun.lock", origLockRaw);
-			throw err;
+			run(["git", "add", ...releaseFiles], { inherit: true });
+			stagedReleaseFiles = true;
+			run(["git", "commit", "-m", `chore(release): ${tag}`], { inherit: true });
+		} else {
+			runChecks(run);
 		}
-		run(["git", "add", "package.json", ...(hasLock ? ["bun.lock"] : [])], { inherit: true });
-		run(["git", "commit", "-m", `chore(release): ${tag}`], { inherit: true });
-	} else {
-		runChecks(run);
+	} catch (err) {
+		if (stagedReleaseFiles) {
+			run(["git", "reset", "-q", "HEAD", "--", ...releaseFiles], { allowFail: true });
+		}
+		writeFileSync("package.json", origPkgRaw);
+		if (hasLock) writeFileSync("bun.lock", origLockRaw);
+		throw err;
 	}
 
 	let createdTgz = "";
@@ -223,13 +250,6 @@ export function publishRelease(
 		}
 		run(["git", "push", "origin", branch], { inherit: true });
 		run(["git", "push", "origin", tag], { inherit: true });
-
-		const releaseView = run(["gh", "release", "view", tag, "--repo", repoSlug, "--json", "tagName"], {
-			allowFail: true,
-		});
-		if (releaseView.exitCode === 0) {
-			throw new Error(`Release ${tag} already exists on ${repoSlug}. Inspect it before uploading or replacing assets.`);
-		}
 
 		run(["gh", "release", "create", tag, tgzPath, shaPath, "--repo", repoSlug, "--title", tag, "--generate-notes"], {
 			inherit: true,
