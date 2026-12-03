@@ -12,7 +12,8 @@
   "files": [
     "dist",
     "README.md",
-    "CONTEXT.md"
+    "CONTEXT.md",
+    "LICENSE"
   ],
   "omp": {
     "extensions": [
@@ -41,6 +42,14 @@
     "extension"
   ],
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/victordlp8/codegraph-omp.git"
+  },
+  "bugs": {
+    "url": "https://github.com/victordlp8/codegraph-omp/issues"
+  },
+  "homepage": "https://github.com/victordlp8/codegraph-omp#readme",
   "devDependencies": {
     "@types/bun": "^1.4.4",
     "typescript": "^7.0.2"
