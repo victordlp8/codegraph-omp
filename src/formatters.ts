@@ -247,19 +247,31 @@ export function formatFindAugmentation(options: FindAugmentationOptions): string
 
   // Also recover external callers of symbols inside the @judge hits (since PASSAGE_CRITERIA.no excludes callers)
   let callerEntries = 0;
+  let rangeQueries = 0;
+  let callerLookups = 0;
+  const MAX_RANGE_QUERIES = 10;
+  const MAX_CALLER_LOOKUPS = 16;
+  const seenNodeIds = new Set<string>();
   for (const hit of codeHits.slice(0, 5)) {
-    if (callerEntries >= 4) break;
-    const range = hit.ranges[0];
-    const nodes = range
-      ? db.getNodesInRange(hit.rel, range.start, range.end, 3)
-      : db.getNodesInFile(hit.rel, 3);
-    for (const node of nodes) {
-      if (callerEntries >= 4) break;
-      const callers = db.getExternalCallers(node.id, hit.rel, Math.min(4, config.maxCallers) + 1);
-      if (callers.length === 0) continue;
-      const callerStr = formatEdgeList(callers, Math.min(4, config.maxCallers));
-      lines.push(`- callers of ${node.name} (${hit.rel}:${node.startLine}): ${callerStr}`);
-      callerEntries++;
+    if (callerEntries >= 4 || rangeQueries >= MAX_RANGE_QUERIES || callerLookups >= MAX_CALLER_LOOKUPS) break;
+    const ranges = hit.ranges.length > 0 ? hit.ranges.slice(0, 4) : [undefined];
+    for (const range of ranges) {
+      if (callerEntries >= 4 || rangeQueries >= MAX_RANGE_QUERIES || callerLookups >= MAX_CALLER_LOOKUPS) break;
+      rangeQueries++;
+      const nodes = range
+        ? db.getNodesInRange(hit.rel, range.start, range.end, 3)
+        : db.getNodesInFile(hit.rel, 3);
+      for (const node of nodes) {
+        if (callerEntries >= 4 || callerLookups >= MAX_CALLER_LOOKUPS) break;
+        if (seenNodeIds.has(node.id)) continue;
+        seenNodeIds.add(node.id);
+        callerLookups++;
+        const callers = db.getExternalCallers(node.id, hit.rel, Math.min(4, config.maxCallers) + 1);
+        if (callers.length === 0) continue;
+        const callerStr = formatEdgeList(callers, Math.min(4, config.maxCallers));
+        lines.push(`- callers of ${node.name} (${hit.rel}:${node.startLine}): ${callerStr}`);
+        callerEntries++;
+      }
     }
   }
 

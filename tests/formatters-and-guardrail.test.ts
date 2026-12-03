@@ -205,6 +205,89 @@ describe("formatters (read, grep, find)", () => {
       db.close();
     }
   });
+
+  test("formatFindAugmentation inspects all disjoint ranges, deduplicates callers, and respects limits", () => {
+    const dir = createMultiFileRepo();
+    const db = openGraphDb(dir)!;
+    try {
+      // Disjoint ranges: first range has no callers, second range has external caller (loadUser -> buildProfile)
+      const disjoint = formatFindAugmentation({
+        db,
+        input: { query: "loadUser", grep_keywords: [] },
+        details: {
+          hits: [
+            {
+              rel: "src/repo.ts",
+              ranges: [
+                { start: 1, end: 1 },
+                { start: 2, end: 4 },
+              ],
+            },
+          ],
+          coverage: "complete",
+        },
+        isError: false,
+        config: DEFAULT_CONFIG,
+      });
+      expect(disjoint).not.toBeNull();
+      expect(disjoint!).toContain("callers of loadUser");
+      expect(disjoint!).toContain("buildProfile");
+
+      // Overlapping ranges -> deduplicated (loadUser appears once)
+      const overlap = formatFindAugmentation({
+        db,
+        input: { query: "loadUser", grep_keywords: [] },
+        details: {
+          hits: [
+            {
+              rel: "src/repo.ts",
+              ranges: [
+                { start: 2, end: 4 },
+                { start: 3, end: 4 },
+              ],
+            },
+          ],
+          coverage: "complete",
+        },
+        isError: false,
+        config: DEFAULT_CONFIG,
+      });
+      expect(overlap).not.toBeNull();
+      const loadUserMatches = overlap!.match(/callers of loadUser/g) ?? [];
+      expect(loadUserMatches.length).toBe(1);
+
+      // Respects maxCallers limit
+      const limited = formatFindAugmentation({
+        db,
+        input: { query: "buildProfile", grep_keywords: [] },
+        details: {
+          hits: [{ rel: "src/service.ts", ranges: [{ start: 2, end: 10 }] }],
+          coverage: "complete",
+        },
+        isError: false,
+        config: { ...DEFAULT_CONFIG, maxCallers: 2 },
+      });
+      expect(limited).not.toBeNull();
+      expect(limited!).toContain("(+more)");
+
+      // Large input with many ranges -> bounded work, no crash/hang, output capped
+      const manyRanges = Array.from({ length: 50 }, (_, i) => ({ start: i + 1, end: i + 1 }));
+      const large = formatFindAugmentation({
+        db,
+        input: { query: "buildProfile", grep_keywords: [] },
+        details: {
+          hits: [{ rel: "src/service.ts", ranges: manyRanges }],
+          coverage: "complete",
+        },
+        isError: false,
+        config: DEFAULT_CONFIG,
+      });
+      expect(large).not.toBeNull();
+      expect(large!).toContain("callers of buildProfile");
+    } finally {
+      db.close();
+    }
+  });
 });
 
 describe("guardrail (Advisory & Signature-Aware Strict)", () => {
@@ -434,8 +517,9 @@ describe("codegraphOmpExtension entrypoint wiring", () => {
         isError: false,
       } satisfies OmpToolResultEvent,
       ctx,
-    )) as { additionalContext?: string } | undefined;
+    )) as { additionalContext?: string; content?: unknown } | undefined;
     expect(readRes?.additionalContext).toContain("buildProfile");
+    expect(readRes?.content).toBeUndefined();
 
     const editCall = (await emit(
       "tool_call",
