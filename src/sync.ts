@@ -63,6 +63,31 @@ export interface ResolveCliOptions {
   probeVersion?: (command: string) => Promise<VersionProbeResult>;
 }
 
+async function killProcessTree(proc: { pid: number; kill: (signal?: number | NodeJS.Signals) => void }): Promise<void> {
+  if (process.platform === "win32") {
+    try {
+      const killer = Bun.spawn(["taskkill", "/PID", String(proc.pid), "/T", "/F"], {
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      await killer.exited;
+    } catch {
+      // ignore taskkill spawn failure
+    }
+  } else {
+    try {
+      process.kill(-proc.pid, "SIGKILL");
+    } catch {
+      // process group may already be gone
+    }
+  }
+  try {
+    proc.kill(9);
+  } catch {
+    // process already exited
+  }
+}
+
 export async function defaultCliRunner(
   command: string,
   args: readonly string[],
@@ -73,30 +98,40 @@ export async function defaultCliRunner(
     cwd,
     stdout: "pipe",
     stderr: "pipe",
+    ...(process.platform !== "win32" ? { detached: true } : {}),
   });
 
   let timedOut = false;
+  let settleTimer: Timer | undefined;
+  const { promise: timeoutPromise, resolve: resolveTimeout } = Promise.withResolvers<CliExecResult>();
+
   const timer = setTimeout(() => {
     timedOut = true;
-    try {
-      proc.kill();
-    } catch {
-      // process already exited
-    }
+    void killProcessTree(proc).finally(() => {
+      // Guarantee defaultCliRunner settles promptly even if an OS pipe handle remains open
+      settleTimer = setTimeout(() => {
+        resolveTimeout({ exitCode: 124, stdout: "", stderr: `Timed out after ${timeoutMs}ms` });
+      }, 100);
+      settleTimer.unref?.();
+    });
   }, timeoutMs);
 
   try {
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
+    const completionPromise = Promise.all([
+      new Response(proc.stdout).text().catch(() => ""),
+      new Response(proc.stderr).text().catch(() => ""),
       proc.exited,
-    ]);
-    if (timedOut) {
-      return { exitCode: 124, stdout, stderr: stderr || `Timed out after ${timeoutMs}ms` };
-    }
-    return { exitCode, stdout, stderr };
+    ]).then(([stdout, stderr, exitCode]): CliExecResult => {
+      if (timedOut) {
+        return { exitCode: 124, stdout, stderr: stderr || `Timed out after ${timeoutMs}ms` };
+      }
+      return { exitCode, stdout, stderr };
+    });
+
+    return await Promise.race([completionPromise, timeoutPromise]);
   } finally {
     clearTimeout(timer);
+    clearTimeout(settleTimer);
   }
 }
 

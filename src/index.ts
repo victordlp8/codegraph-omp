@@ -23,7 +23,14 @@ export default function codegraphOmpExtension(pi: OmpExtensionAPI): void {
   let cliCommand: string | null = null;
   let cliChecked = false;
   let workspaceActive = false;
-  const refreshConfigAndCli = async (cwd: string, ctx?: OmpToolContext): Promise<void> => {
+  let sessionGeneration = 0;
+  let beforeAgentStartGeneration = 0;
+  const refreshConfigAndCli = async (
+    cwd: string,
+    ctx?: OmpToolContext,
+    isStale?: () => boolean,
+  ): Promise<void> => {
+    const generation = sessionGeneration;
     const loaded = loadConfig({ cwd });
     config = loaded.config;
     for (const warning of loaded.warnings) {
@@ -37,6 +44,7 @@ export default function codegraphOmpExtension(pi: OmpExtensionAPI): void {
     }
 
     const cli = await resolveCodeGraphCli({ configuredBin: config.codegraphBin, eagerProbe: false });
+    if (generation !== sessionGeneration || isStale?.()) return;
     cliChecked = true;
     if (cli.kind === "available") {
       cliCommand = cli.command;
@@ -60,6 +68,7 @@ export default function codegraphOmpExtension(pi: OmpExtensionAPI): void {
   });
 
   pi.on("session_start", async (_event, ctx) => {
+    sessionGeneration++;
     ledger.reset();
     cliChecked = false;
     workspaceActive = false;
@@ -67,12 +76,14 @@ export default function codegraphOmpExtension(pi: OmpExtensionAPI): void {
   });
 
   pi.on("session_clear", async () => {
+    sessionGeneration++;
     ledger.reset();
     syncCoordinator.dispose();
     dbStore.closeAll();
   });
 
   pi.on("session_switch", async (_event, ctx) => {
+    sessionGeneration++;
     ledger.reset();
     syncCoordinator.dispose();
     dbStore.closeAll();
@@ -82,6 +93,7 @@ export default function codegraphOmpExtension(pi: OmpExtensionAPI): void {
   });
 
   pi.on("session_shutdown", async () => {
+    sessionGeneration++;
     ledger.reset();
     syncCoordinator.dispose();
     dbStore.closeAll();
@@ -89,10 +101,19 @@ export default function codegraphOmpExtension(pi: OmpExtensionAPI): void {
     workspaceActive = false;
   });
 
+  const HANDLER_BUDGET_MS = 25_000;
+
   pi.on("before_agent_start", async (_event, ctx) => {
-    try {
+    let budgetTimer: Timer | undefined;
+    const generation = sessionGeneration;
+    const agentStartGen = ++beforeAgentStartGeneration;
+    let timedOut = false;
+    const isStale = () =>
+      timedOut || generation !== sessionGeneration || agentStartGen !== beforeAgentStartGeneration;
+    const run = async (): Promise<void> => {
       if (!cliChecked) {
-        await refreshConfigAndCli(ctx.cwd, ctx);
+        await refreshConfigAndCli(ctx.cwd, ctx, isStale);
+        if (isStale()) return;
       }
       if (!config.enabled || !cliCommand) {
         workspaceActive = false;
@@ -106,30 +127,49 @@ export default function codegraphOmpExtension(pi: OmpExtensionAPI): void {
         dirtySinceLastSync: ledger.dirtySinceLastSync,
         store: dbStore,
       });
-
+      if (isStale()) return;
       if (sync.kind === "fresh" || sync.kind === "initialized" || sync.kind === "synced") {
         ledger.clearDirty();
         workspaceActive = true;
       } else if (sync.kind === "skipped") {
         workspaceActive = false;
       } else {
-        const probe = await probeCodeGraphVersion(cliCommand);
-        if (!probe.ok) {
-          const failedCmd = cliCommand;
-          cliCommand = null;
-          workspaceActive = false;
-          if (ledger.markWarnedMissingCli()) {
-            const notice = `codegraph-omp inactive (Failed to execute '${failedCmd} --version': ${probe.error ?? "unknown error"}). Install @colbymchenry/codegraph to enable AST augmentation.`;
-            pi.logger.info(`[codegraph-omp] ${notice}`);
-            ctx?.ui?.notify?.(notice, "info");
+        if (!sync.error.startsWith("Timed out after ")) {
+          const probe = await probeCodeGraphVersion(cliCommand);
+          if (isStale()) return;
+          if (!probe.ok) {
+            const failedCmd = cliCommand;
+            cliCommand = null;
+            workspaceActive = false;
+            if (ledger.markWarnedMissingCli()) {
+              const notice = `codegraph-omp inactive (Failed to execute '${failedCmd} --version': ${probe.error ?? "unknown error"}). Install @colbymchenry/codegraph to enable AST augmentation.`;
+              pi.logger.info(`[codegraph-omp] ${notice}`);
+              ctx?.ui?.notify?.(notice, "info");
+            }
+            return;
           }
-          return;
         }
         pi.logger.warn(`[codegraph-omp] Pre-Request Sync failed (${sync.error}); proceeding fail-open.`);
         workspaceActive = dbStore.hasActiveNodes(ctx.cwd);
       }
+    };
+
+    try {
+      const { promise: budgetPromise, resolve: resolveBudget } = Promise.withResolvers<"budget-exceeded">();
+      budgetTimer = setTimeout(() => resolveBudget("budget-exceeded"), HANDLER_BUDGET_MS);
+      budgetTimer.unref?.();
+      const outcome = await Promise.race([run().then(() => "done" as const), budgetPromise]);
+      if (outcome === "budget-exceeded") {
+        timedOut = true;
+        pi.logger.warn(`[codegraph-omp] before_agent_start exceeded ${HANDLER_BUDGET_MS}ms budget; proceeding fail-open.`);
+        if (generation === sessionGeneration && agentStartGen === beforeAgentStartGeneration) {
+          workspaceActive = dbStore.hasActiveNodes(ctx.cwd);
+        }
+      }
     } catch (err) {
       pi.logger.warn(`[codegraph-omp] before_agent_start error: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      clearTimeout(budgetTimer);
     }
   });
 

@@ -11,7 +11,7 @@ import {
   getDaemonSocketCandidates,
 } from "../src/daemon-client";
 import { openGraphDb } from "../src/db";
-import { createSyncCoordinator, hasWorkspaceChangesSinceSync, runPreRequestSync } from "../src/sync";
+import { createSyncCoordinator, defaultCliRunner, hasWorkspaceChangesSinceSync, runPreRequestSync } from "../src/sync";
 
 const tempDirs: string[] = [];
 
@@ -253,5 +253,27 @@ describe("daemon-client & CLI fallback", () => {
       ok: true,
       text: "cli:explore-output",
     });
+  });
+});
+
+describe("defaultCliRunner timeout", () => {
+  // Integration test exercising real OS process-tree termination on timeout; fake timers cannot drive Bun.spawn/taskkill.
+  test("returns promptly on timeout even when wrapper spawns a child holding stdio pipes", async () => {
+    const dir = makeTempDir("cg-cli-timeout-");
+    const isWin = process.platform === "win32";
+    const scriptPath = path.join(dir, isWin ? "shim.cmd" : "shim.sh");
+    if (isWin) {
+      writeFileSync(scriptPath, "@echo off\r\nbun -e \"setTimeout(() => {}, 5000)\"\r\n");
+    } else {
+      writeFileSync(scriptPath, "#!/bin/sh\nbun -e \"setTimeout(() => {}, 5000)\"\n", { mode: 0o755 });
+    }
+
+    const start = performance.now();
+    const res = await defaultCliRunner(scriptPath, [], dir, 250);
+    const elapsedMs = performance.now() - start;
+
+    expect(res.exitCode).toBe(124);
+    expect(res.stderr).toContain("Timed out after 250ms");
+    expect(elapsedMs).toBeLessThan(1500);
   });
 });
